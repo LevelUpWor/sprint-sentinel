@@ -1,4 +1,6 @@
-import { kvs } from '@forge/kvs';
+// Read kvs off the default export so Node 22 can load the CommonJS @forge/kvs under module mocks.
+import kvsModule from '@forge/kvs';
+const { kvs } = kvsModule;
 
 const DEFAULT_CONFIG = {
   projects: [],

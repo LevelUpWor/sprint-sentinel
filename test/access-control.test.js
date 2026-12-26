@@ -10,15 +10,17 @@ const state = {
   permissionDown: false,
 };
 
-mock.module("@forge/kvs", {
-  exports: {
+// Node 22 spells mock.module options defaultExport/namedExports; Node 24 uses exports.
+const NODE_24_MOCKS = Number(process.versions.node.split('.')[0]) >= 24;
+const kvsMock = {
     kvs: {
       get: async (key) => kv.get(key),
       set: async (key, value) => { kv.set(key, JSON.parse(JSON.stringify(value))); },
       delete: async (key) => { kv.delete(key); },
     },
-  },
-});
+};
+if (NODE_24_MOCKS) mock.module('@forge/kvs', { exports: kvsMock });
+else mock.module('@forge/kvs', { defaultExport: kvsMock, namedExports: kvsMock });
 
 function jsonResponse(status, body) {
   return { status, ok: status < 400, json: async () => body, text: async () => JSON.stringify(body) };
@@ -58,16 +60,14 @@ function appClient() {
   };
 }
 
-mock.module('@forge/api', {
-  exports: {
-    default: {
+const apiMock = {
       asUser: () => userClient(),
       asApp: () => appClient(),
       fetch: async () => jsonResponse(500, {}),
-    },
-    route: (strings, ...values) => String.raw({ raw: strings }, ...values.map(String)),
-  },
-});
+  route: (strings, ...values) => String.raw({ raw: strings }, ...values.map(String)),
+};
+if (NODE_24_MOCKS) mock.module('@forge/api', { exports: { default: apiMock } });
+else mock.module('@forge/api', { defaultExport: apiMock, namedExports: { route: apiMock.route } });
 
 const app = await import('../src/index.js');
 
