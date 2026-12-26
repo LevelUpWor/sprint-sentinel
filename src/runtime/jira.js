@@ -1,4 +1,6 @@
-import api, { route } from '@forge/api';
+// Node 22 cannot bind the named export of the CommonJS @forge/api; read route off the default export.
+import api, { default as forgeApi } from '@forge/api';
+const { route } = forgeApi;
 import { adfDoc } from '../lib/adf.js';
 import { discoverStoryPointField } from '../lib/normalize.js';
 import { withRetry } from '../lib/selfheal.js';
