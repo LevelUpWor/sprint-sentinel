@@ -6,7 +6,7 @@
   "description": "Sprint Sentinel, an autonomous Jira and Confluence delivery agent for Codegeist 2026.",
   "license": "MIT",
   "scripts": {
-    "test": "node --test",
+    "test": "node --experimental-test-module-mocks --test",
     "lint": "eslint .",
     "simulate": "node scripts/simulate.js",
     "forge:lint": "forge lint"

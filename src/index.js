@@ -1,4 +1,5 @@
-import Resolver from '@forge/resolver';
+import ResolverModule from '@forge/resolver';
+const Resolver = typeof ResolverModule === 'function' ? ResolverModule : ResolverModule.default;
 import { readConnectionEvent } from './lib/connection.js';
 import {
   decideAndApply,
@@ -16,6 +17,13 @@ import {
 } from './lib/ids.js';
 import { shouldRescan } from './lib/time.js';
 import { createRuntime } from './runtime/deps.js';
+import {
+  DENIED_ADMIN,
+  DENIED_BROWSE,
+  browsableProjects,
+  canAdminister,
+  canBrowseProject,
+} from './runtime/access.js';
 
 const resolver = new Resolver();
 
@@ -64,7 +72,7 @@ function issueSlice(view, issueKey) {
   };
 }
 
-async function buildProjectView(projectKey) {
+async function buildProjectView(projectKey, context) {
   const runtime = await createRuntime();
   const config = await runtime.store.getConfig();
   const status = await runtime.store.getStatus();
@@ -77,7 +85,8 @@ async function buildProjectView(projectKey) {
     config: {
       spaceKey: config.spaceKey || '',
       thresholds: config.thresholds || {},
-      projects: config.projects || [],
+      // Only list watched projects the calling user can browse.
+      projects: context ? await browsableProjects(context, config.projects || []) : config.projects || [],
     },
     status,
     sprint: snapshot?.sprint || null,
@@ -93,22 +102,24 @@ async function buildProjectView(projectKey) {
 resolver.define('getProjectView', async ({ payload, context }) => {
   const projectKey = projectFromContext(context, payload);
   if (!projectKey) throw new Error('Open Sprint Sentinel from a Jira project.');
-  return buildProjectView(projectKey);
+  if (!(await canBrowseProject(context, projectKey))) throw new Error(DENIED_BROWSE);
+  return buildProjectView(projectKey, context);
 });
 
 resolver.define('getIssueView', async ({ payload, context }) => {
   const projectKey = projectFromContext(context, payload);
   const issueKey = issueFromContext(context, payload);
   if (!projectKey || !issueKey) throw new Error('Open an issue to see its delivery risks.');
-  return issueSlice(await buildProjectView(projectKey), issueKey);
+  if (!(await canBrowseProject(context, projectKey))) throw new Error(DENIED_BROWSE);
+  return issueSlice(await buildProjectView(projectKey, context), issueKey);
 });
 
-resolver.define('getConfluenceView', async () => {
+resolver.define('getConfluenceView', async ({ context }) => {
   const runtime = await createRuntime();
   const config = await runtime.store.getConfig();
   const status = await runtime.store.getStatus();
   const projects = [];
-  for (const projectKey of config.projects || []) {
+  for (const projectKey of await browsableProjects(context, config.projects || [])) {
     const snapshot = await runtime.store.getSnapshot(projectKey);
     projects.push({
       projectKey,
@@ -117,7 +128,7 @@ resolver.define('getConfluenceView', async () => {
     });
   }
   return {
-    config: { spaceKey: config.spaceKey || '', projects: config.projects || [] },
+    config: { spaceKey: config.spaceKey || '', projects: projects.map((item) => item.projectKey) },
     status,
     projects,
   };
@@ -126,10 +137,16 @@ resolver.define('getConfluenceView', async () => {
 resolver.define('scanNow', async ({ payload, context }) => {
   const projectKey = projectFromContext(context, payload);
   if (!projectKey) throw new Error('Choose a project before running a check.');
+  if (!(await canBrowseProject(context, projectKey))) throw new Error(DENIED_BROWSE);
   const runtime = await createRuntime({ preferUser: true, cloudId: cloudIdFrom(context) });
-  await setWatch({ store: runtime.store, projectKey, watch: true });
+  // Starting to watch a project changes app-wide config, so only an admin may do it.
+  // A non-admin can still run a one-off check on a project they can browse.
+  const watched = ((await runtime.store.getConfig()).projects || []).includes(projectKey);
+  if (!watched && (await canAdminister(context, projectKey))) {
+    await setWatch({ store: runtime.store, projectKey, watch: true });
+  }
   const result = await runScan({ projectKey, deps: runtime, force: true });
-  const view = await buildProjectView(projectKey);
+  const view = await buildProjectView(projectKey, context);
   const issueKey = issueFromContext(context, payload);
   const body = issueKey ? issueSlice(view, issueKey) : view;
   return { ...body, scanError: result.ok ? null : result.error };
@@ -138,12 +155,14 @@ resolver.define('scanNow', async ({ payload, context }) => {
 resolver.define('setWatch', async ({ payload, context }) => {
   const projectKey = projectFromContext(context, payload);
   if (!projectKey) throw new Error('Choose a project to watch.');
+  if (!(await canAdminister(context, projectKey))) throw new Error(DENIED_ADMIN);
   const runtime = await createRuntime();
   await setWatch({ store: runtime.store, projectKey, watch: Boolean(payload?.watch) });
-  return buildProjectView(projectKey);
+  return buildProjectView(projectKey, context);
 });
 
 resolver.define('saveSettings', async ({ payload, context }) => {
+  if (!(await canAdminister(context, projectFromContext(context, payload)))) throw new Error(DENIED_ADMIN);
   const runtime = await createRuntime();
   await saveSettings({
     store: runtime.store,
@@ -155,12 +174,14 @@ resolver.define('saveSettings', async ({ payload, context }) => {
   });
   const projectKey = projectFromContext(context, payload);
   if (!projectKey) return { saved: true };
-  return buildProjectView(projectKey);
+  if (!(await canBrowseProject(context, projectKey))) return { saved: true };
+  return buildProjectView(projectKey, context);
 });
 
 resolver.define('decide', async ({ payload, context }) => {
   const projectKey = projectFromContext(context, payload);
   if (!projectKey || !payload?.proposalId) throw new Error('Choose a proposal to approve or dismiss.');
+  if (!(await canBrowseProject(context, projectKey))) throw new Error(DENIED_BROWSE);
   const runtime = await createRuntime({ preferUser: true, cloudId: cloudIdFrom(context) });
   const result = await decideAndApply({
     projectKey,
@@ -169,32 +190,34 @@ resolver.define('decide', async ({ payload, context }) => {
     actor: actorFrom(context),
     deps: runtime,
   });
-  const view = await buildProjectView(projectKey);
+  const view = await buildProjectView(projectKey, context);
   const issueKey = issueFromContext(context, payload);
   const body = issueKey ? issueSlice(view, issueKey) : view;
   return { ...body, actionError: result.ok ? null : result.error };
 });
 
 resolver.define('writeDigest', async ({ payload, context }) => {
+  const projectKey = projectFromContext(context, payload);
+  if (!(await canAdminister(context, projectKey))) throw new Error(DENIED_ADMIN);
   const runtime = await createRuntime({ preferUser: true, cloudId: cloudIdFrom(context) });
   if (payload?.spaceKey) {
     await saveSettings({ store: runtime.store, spaceKey: payload.spaceKey });
   }
-  const projectKey = projectFromContext(context, payload);
   const result = await writeDigest({
     deps: runtime,
     projectKeys: projectKey ? [projectKey] : undefined,
   });
   if (projectKey) {
-    const view = await buildProjectView(projectKey);
+    const view = await buildProjectView(projectKey, context);
     return { ...view, digestError: result.ok ? null : result.error };
   }
   const status = await runtime.store.getStatus();
   const config = await runtime.store.getConfig();
+  const visible = await browsableProjects(context, config.projects || []);
   return {
     status,
-    config: { spaceKey: config.spaceKey || '', projects: config.projects || [] },
-    projects: (config.projects || []).map((key) => ({ projectKey: key })),
+    config: { spaceKey: config.spaceKey || '', projects: visible },
+    projects: visible.map((key) => ({ projectKey: key })),
     digestError: result.ok ? null : result.error,
   };
 });
@@ -263,6 +286,7 @@ function requireConfirm(payload) {
 export async function actionScanProject(payload, context) {
   const projectKey = projectFromContext(context, payload);
   if (!projectKey) return { error: 'Provide a project key such as PROJ.' };
+  if (!(await canBrowseProject(context, projectKey))) return { error: DENIED_BROWSE };
   const runtime = await createRuntime({ preferUser: true, cloudId: cloudIdFrom(context) });
   const result = await runScan({ projectKey, deps: runtime, force: true });
   if (!result.ok) return { error: result.error, projectKey };
@@ -279,6 +303,7 @@ export async function actionExplainIssue(payload, context) {
   const issueKey = issueFromContext(context, payload);
   const projectKey = projectFromContext(context, payload) || projectKeyFromIssueKey(issueKey);
   if (!projectKey || !issueKey) return { error: 'Provide an issue key such as PROJ-1.' };
+  if (!(await canBrowseProject(context, projectKey))) return { error: DENIED_BROWSE };
   const runtime = await createRuntime({ preferUser: true, cloudId: cloudIdFrom(context) });
   let snapshot = await runtime.store.getSnapshot(projectKey);
   if (!snapshot?.scannedAt || shouldRescan(snapshot.scannedAt, new Date().toISOString())) {
@@ -298,6 +323,7 @@ export async function actionExplainIssue(payload, context) {
 export async function actionListPending(payload, context) {
   const projectKey = projectFromContext(context, payload);
   if (!projectKey) return { error: 'Provide a project key such as PROJ.' };
+  if (!(await canBrowseProject(context, projectKey))) return { error: DENIED_BROWSE };
   const runtime = await createRuntime();
   const proposals = await runtime.store.listProposals(projectKey);
   return {
@@ -316,12 +342,13 @@ export async function actionListPending(payload, context) {
 
 export async function actionProjectHealth(payload, context) {
   const projectKey = projectFromContext(context, payload);
+  if (projectKey && !(await canBrowseProject(context, projectKey))) return { error: DENIED_BROWSE };
   const runtime = await createRuntime();
   const status = await runtime.store.getStatus();
   const config = await runtime.store.getConfig();
   return {
     projectKey,
-    watched: config.projects || [],
+    watched: await browsableProjects(context, config.projects || []),
     spaceKey: config.spaceKey || '',
     grokConfigured: Boolean(process.env.XAI_API_KEY),
     model: process.env.XAI_MODEL || 'grok-4.7',
@@ -332,6 +359,7 @@ export async function actionProjectHealth(payload, context) {
 export async function actionGraphContext(payload, context) {
   const projectKey = projectFromContext(context, payload);
   if (!projectKey) return { error: 'Provide a project key such as PROJ.' };
+  if (!(await canBrowseProject(context, projectKey))) return { error: DENIED_BROWSE };
   const runtime = await createRuntime({ preferUser: true, cloudId: cloudIdFrom(context) });
   const snapshot = await runtime.store.getSnapshot(projectKey);
   if (!snapshot) return { projectKey, graph: null, note: 'Run a check before asking for Teamwork Graph context.' };
@@ -342,6 +370,7 @@ export async function actionProposeFix(payload, context) {
   const projectKey = projectFromContext(context, payload);
   const riskId = payload?.riskId;
   if (!projectKey || !riskId) return { error: 'Provide a project key and a risk id from scan-project.' };
+  if (!(await canBrowseProject(context, projectKey))) return { error: DENIED_BROWSE };
   const runtime = await createRuntime();
   const snapshot = await runtime.store.getSnapshot(projectKey);
   const risk = (snapshot?.risks || []).find((item) => item.id === riskId);
@@ -364,6 +393,7 @@ export async function actionApproveFix(payload, context) {
   }
   const projectKey = projectFromContext(context, payload);
   if (!projectKey || !payload?.proposalId) return { applied: false, error: 'Provide the project key and proposal id.' };
+  if (!(await canBrowseProject(context, projectKey))) return { applied: false, error: DENIED_BROWSE };
   const runtime = await createRuntime({ preferUser: true, cloudId: cloudIdFrom(context) });
   const result = await decideAndApply({
     projectKey,
@@ -385,6 +415,7 @@ export async function actionDismissFix(payload, context) {
   }
   const projectKey = projectFromContext(context, payload);
   if (!projectKey || !payload?.proposalId) return { dismissed: false, error: 'Provide the project key and proposal id.' };
+  if (!(await canBrowseProject(context, projectKey))) return { dismissed: false, error: DENIED_BROWSE };
   const runtime = await createRuntime({ preferUser: true, cloudId: cloudIdFrom(context) });
   const result = await decideAndApply({
     projectKey,
@@ -400,6 +431,7 @@ export async function actionWriteDigest(payload, context) {
   if (!requireConfirm(payload)) {
     return { written: false, error: 'Refused. Ask the user before publishing a Confluence page, then call again with confirm true.' };
   }
+  if (!(await canAdminister(context, projectFromContext(context, payload)))) return { written: false, error: DENIED_ADMIN };
   const runtime = await createRuntime({ preferUser: true, cloudId: cloudIdFrom(context) });
   if (payload?.spaceKey) await saveSettings({ store: runtime.store, spaceKey: payload.spaceKey });
   const projectKey = projectFromContext(context, payload);
